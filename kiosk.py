@@ -16,6 +16,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 
 os.environ.setdefault("GTK_A11Y", "none")  # no accessibility bus on this desktop
@@ -44,8 +45,9 @@ window { background-color: #101418; }
 .kiosk-clock { font-size: 20px; font-weight: 600; color: #e6edf3; font-feature-settings: "tnum"; }
 .stat-card { background-color: #161b22; border-radius: 12px; padding: 8px 10px; border: 1px solid #262c36; }
 .card-title { font-size: 12px; font-weight: 700; color: #8b949e; letter-spacing: 1px; }
-.big-value { font-size: 34px; font-weight: 700; color: #e6edf3; font-feature-settings: "tnum"; }
+.big-value { font-size: 30px; font-weight: 700; color: #e6edf3; font-feature-settings: "tnum"; }
 .big-unit { font-size: 16px; font-weight: 500; color: #8b949e; margin-bottom: 5px; }
+.mid-value { font-size: 21px; font-weight: 700; color: #e6edf3; font-feature-settings: "tnum"; }
 .small-value { font-size: 13px; color: #c9d1d9; font-feature-settings: "tnum"; }
 .dim { color: #8b949e; }
 .warn { color: #f0b429; }
@@ -80,6 +82,48 @@ def find_hwmon(name):
         except OSError:
             pass
     return None
+
+
+def find_v3d_card():
+    """Return (sysfs device dir, drm minor) of the v3d render GPU, or (None, None)."""
+    for card in sorted(glob.glob("/sys/class/drm/card[0-9]*")):
+        if "-" in os.path.basename(card):
+            continue  # connectors like card1-HDMI-A-1
+        try:
+            with open(os.path.join(card, "device", "uevent")) as fh:
+                if "DRIVER=v3d" in fh.read():
+                    return os.path.join(card, "device"), os.path.basename(card)[4:]
+        except OSError:
+            pass
+    return None, None
+
+
+def read_gpu_stats(path):
+    """Parse v3d gpu_stats: {queue: (timestamp_ns, jobs, runtime_ns)}."""
+    out = {}
+    try:
+        with open(path) as fh:
+            next(fh)
+            for line in fh:
+                parts = line.split()
+                if len(parts) == 4:
+                    out[parts[0]] = (int(parts[1]), int(parts[2]), int(parts[3]))
+    except (OSError, ValueError, StopIteration):
+        pass
+    return out
+
+
+def read_meminfo_kb(*keys):
+    vals = {}
+    try:
+        with open("/proc/meminfo") as fh:
+            for line in fh:
+                k, v = line.split(":", 1)
+                if k in keys:
+                    vals[k] = int(v.split()[0])
+    except (OSError, ValueError):
+        pass
+    return vals
 
 
 def default_interface():
@@ -130,6 +174,78 @@ def human_duration(seconds):
     return f"{minutes}m"
 
 
+HAILO_POLL_S = 2.0
+
+
+class HailoPoller:
+    """Polls the Hailo NPU on a background thread.
+
+    Opens and releases the device on every poll so the kiosk never holds it
+    while an inference app wants it. Uses query_performance_stats() when the
+    installed HailoRT has it (5.3+); older runtimes only give temperature.
+    """
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.state = {"present": os.path.exists("/dev/hailo0"), "error": None}
+        self.util_hist = collections.deque(maxlen=HISTORY)
+        if self.state["present"]:
+            threading.Thread(target=self._run, name="hailo-poll", daemon=True).start()
+
+    def snapshot(self):
+        with self.lock:
+            return dict(self.state)
+
+    def _run(self):
+        try:
+            from hailo_platform import Device  # noqa: WPS433  (optional dependency)
+        except Exception as exc:  # pragma: no cover - depends on installed SDK
+            with self.lock:
+                self.state.update(error=f"hailo_platform unavailable: {exc}")
+            return
+        while True:
+            result = {"present": True, "error": None}
+            try:
+                dev = Device()
+                try:
+                    ctrl = dev.control
+                    ident = ctrl.identify()
+                    result["arch"] = str(getattr(ident, "device_architecture", "")).split(".")[-1]
+                    fw = getattr(ident, "firmware_version", None)
+                    result["fw"] = ".".join(
+                        str(getattr(fw, k)) for k in ("major", "minor", "revision") if hasattr(fw, k)
+                    ) or None
+                    temp = ctrl.get_chip_temperature()
+                    t0 = getattr(temp, "ts0_temperature", None)
+                    t1 = getattr(temp, "ts1_temperature", None)
+                    temps = [t for t in (t0, t1) if t is not None]
+                    result["temp"] = max(temps) if temps else None
+                    if hasattr(ctrl, "query_performance_stats"):
+                        try:
+                            st = ctrl.query_performance_stats(sampling_period_ms=100)
+                        except TypeError:
+                            st = ctrl.query_performance_stats()
+                        def pick(name):
+                            v = getattr(st, name, -1)
+                            return None if v is None or v < 0 else v
+                        result["util"] = pick("nnc_utilization")
+                        result["cpu_util"] = pick("cpu_utilization")
+                        result["dsp_util"] = pick("dsp_utilization")
+                        result["ram_used_kb"] = pick("ram_size_used")
+                        result["ram_total_kb"] = pick("ram_size_total")
+                    else:
+                        result["util"] = None
+                        result["util_note"] = "util needs HailoRT 5.3+"
+                finally:
+                    dev.release()
+            except Exception as exc:
+                result["error"] = str(exc).splitlines()[0][:60]
+            self.util_hist.append(result.get("util") or 0.0)
+            with self.lock:
+                self.state = result
+            time.sleep(HAILO_POLL_S)
+
+
 THROTTLE_BITS = {
     0: "under-voltage",
     1: "freq capped",
@@ -151,6 +267,12 @@ class Stats:
         if fan_dir:
             self.fan_path = os.path.join(fan_dir, "fan1_input")
         self.vcgencmd = shutil.which("vcgencmd")
+        self.gpu_hist = collections.deque(maxlen=HISTORY)
+        self.gpu_dev, gpu_minor = find_v3d_card()
+        self.gpu_stats_path = os.path.join(self.gpu_dev, "gpu_stats") if self.gpu_dev else None
+        self.gpu_bo_path = f"/sys/kernel/debug/dri/{gpu_minor}/bo_stats" if gpu_minor else None
+        self._last_gpu = read_gpu_stats(self.gpu_stats_path) if self.gpu_stats_path else {}
+        self.hailo = HailoPoller()
         self.hostname = socket.gethostname()
         self.kernel = os.uname().release
         self._last_net = None
@@ -171,9 +293,49 @@ class Stats:
         past = [label for bit, label in THROTTLE_BITS.items() if value & (1 << (bit + 16))]
         return now, past
 
+    def vc_clock_mhz(self, name):
+        if not self.vcgencmd:
+            return None
+        try:
+            out = subprocess.run(
+                [self.vcgencmd, "measure_clock", name], capture_output=True, text=True, timeout=1
+            ).stdout
+            return int(out.strip().split("=")[1]) / 1e6
+        except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
+            return None
+
+    def gpu_sample(self):
+        """GPU busy percent per queue since the last call, plus memory figures."""
+        g = {"util": None, "queues": {}, "bo_kb": None, "clock_mhz": None}
+        if self.gpu_stats_path:
+            cur = read_gpu_stats(self.gpu_stats_path)
+            for q, (ts, _jobs, rt) in cur.items():
+                prev = self._last_gpu.get(q)
+                if prev and ts > prev[0]:
+                    g["queues"][q] = 100.0 * (rt - prev[2]) / (ts - prev[0])
+            self._last_gpu = cur
+            busy = [g["queues"].get(q, 0.0) for q in ("bin", "render", "csd")]
+            g["util"] = max(busy) if busy else None
+        if self.gpu_bo_path:
+            try:
+                with open(self.gpu_bo_path) as fh:
+                    for line in fh:
+                        if "bo size" in line:
+                            g["bo_kb"] = int(line.split(":")[1])
+            except (OSError, ValueError):
+                pass  # debugfs not readable by this user
+        g["clock_mhz"] = self.vc_clock_mhz("v3d")
+        mem = read_meminfo_kb("CmaTotal", "CmaFree")
+        g["cma_total_kb"] = mem.get("CmaTotal")
+        g["cma_free_kb"] = mem.get("CmaFree")
+        return g
+
     def sample(self):
         now = time.monotonic()
         s = {}
+
+        s["gpu"] = self.gpu_sample()
+        self.gpu_hist.append(s["gpu"]["util"] or 0.0)
 
         per_core = psutil.cpu_percent(percpu=True)
         s["cpu_per_core"] = per_core
@@ -386,11 +548,13 @@ class KioskWindow(Adw.ApplicationWindow):
         root.append(grid)
 
         grid.attach(self.build_cpu_card(), 0, 0, 1, 1)
-        grid.attach(self.build_thermal_card(), 1, 0, 1, 1)
-        grid.attach(self.build_memory_card(), 2, 0, 1, 1)
+        grid.attach(self.build_gpu_card(), 1, 0, 1, 1)
+        grid.attach(self.build_thermal_card(), 2, 0, 1, 1)
+        grid.attach(self.build_memory_card(), 3, 0, 1, 1)
         grid.attach(self.build_disk_card(), 0, 1, 1, 1)
         grid.attach(self.build_network_card(), 1, 1, 1, 1)
-        grid.attach(self.build_system_card(), 2, 1, 1, 1)
+        grid.attach(self.build_npu_card(), 2, 1, 1, 1)
+        grid.attach(self.build_system_card(), 3, 1, 1, 1)
 
         self.connect("notify::fullscreened", self.on_fullscreen_changed)
         self.connect("close-request", self.on_close_request)
@@ -413,6 +577,19 @@ class KioskWindow(Adw.ApplicationWindow):
         self.cpu_detail = Card.small()
         card.append(self.cpu_detail)
         card.append(Sparkline(self.stats.cpu_hist, fixed_max=100))
+        return card
+
+    def build_gpu_card(self):
+        card = Card("GPU")
+        box, self.gpu_value, _ = Card.big("--", "%")
+        card.append(box)
+        self.gpu_detail = Card.small()
+        card.append(self.gpu_detail)
+        self.gpu_mem = Card.small()
+        card.append(self.gpu_mem)
+        self.gpu_cma = Card.small(css=("small-value", "dim"))
+        card.append(self.gpu_cma)
+        card.append(Sparkline(self.stats.gpu_hist, color=(0.98, 0.65, 0.25), fixed_max=100))
         return card
 
     def build_thermal_card(self):
@@ -454,7 +631,7 @@ class KioskWindow(Adw.ApplicationWindow):
 
     def build_network_card(self):
         card = Card("Network")
-        self.net_ip = Card.small(css=("big-value",))
+        self.net_ip = Card.small(css=("mid-value",))
         card.append(self.net_ip)
         self.net_rates = Card.small()
         card.append(self.net_rates)
@@ -462,6 +639,19 @@ class KioskWindow(Adw.ApplicationWindow):
         graphs.append(Sparkline(self.stats.rx_hist, color=(0.25, 0.73, 0.31)))
         graphs.append(Sparkline(self.stats.tx_hist, color=(0.69, 0.50, 0.97)))
         card.append(graphs)
+        return card
+
+    def build_npu_card(self):
+        card = Card("NPU (Hailo)")
+        box, self.npu_value, _ = Card.big("--", "%")
+        card.append(box)
+        self.npu_detail = Card.small()
+        card.append(self.npu_detail)
+        self.npu_temp = Card.small()
+        card.append(self.npu_temp)
+        self.npu_note = Card.small(css=("small-value", "dim"))
+        card.append(self.npu_note)
+        card.append(Sparkline(self.stats.hailo.util_hist, color=(0.36, 0.78, 0.86), fixed_max=100))
         return card
 
     def build_system_card(self):
@@ -497,6 +687,24 @@ class KioskWindow(Adw.ApplicationWindow):
         mhz = f"{s['cpu_mhz']:.0f} MHz" if s["cpu_mhz"] else ""
         self.cpu_detail.set_label(f"{mhz}   load {s['load'][0]:.2f}")
 
+        g = s["gpu"]
+        if g["util"] is not None:
+            self.gpu_value.set_label(f"{g['util']:.0f}")
+            set_heat_class(self.gpu_value, g["util"], 70, 90)
+            q = g["queues"]
+            clock = f"{g['clock_mhz']:.0f} MHz   " if g["clock_mhz"] else ""
+            self.gpu_detail.set_label(f"{clock}render {q.get('render', 0):.0f}%")
+        else:
+            self.gpu_value.set_label("n/a")
+            self.gpu_detail.set_label("no v3d stats")
+        self.gpu_mem.set_label(
+            f"GPU buffers {human_bytes(g['bo_kb'] * 1024)}" if g["bo_kb"] is not None else "GPU buffers n/a"
+        )
+        if g["cma_total_kb"]:
+            self.gpu_cma.set_label(
+                f"CMA {human_bytes((g['cma_free_kb'] or 0) * 1024)} free / {human_bytes(g['cma_total_kb'] * 1024)}"
+            )
+
         if s["temp"] is not None:
             self.temp_value.set_label(f"{s['temp']:.1f}")
             set_heat_class(self.temp_value, s["temp"], 70, 80)
@@ -522,7 +730,7 @@ class KioskWindow(Adw.ApplicationWindow):
         self.mem_value.set_label(f"{vm.percent:.0f}")
         self.mem_bar.set_value(vm.percent)
         set_heat_class(self.mem_bar, vm.percent, 75, 90)
-        self.mem_detail.set_label(f"{human_bytes(vm.used)} used of {human_bytes(vm.total)}")
+        self.mem_detail.set_label(f"{human_bytes(vm.used)} / {human_bytes(vm.total)}")
         self.swap_detail.set_label(
             f"Swap {human_bytes(sw.used)} / {human_bytes(sw.total)}" if sw.total else "No swap"
         )
@@ -531,11 +739,38 @@ class KioskWindow(Adw.ApplicationWindow):
         self.disk_value.set_label(f"{d.percent:.0f}")
         self.disk_bar.set_value(d.percent)
         set_heat_class(self.disk_bar, d.percent, 80, 92)
-        self.disk_detail.set_label(f"/  {human_bytes(d.free)} free of {human_bytes(d.total)}")
+        self.disk_detail.set_label(f"/  {human_bytes(d.free)} free / {human_bytes(d.total)}")
         b = s["disk_boot"]
         self.boot_detail.set_label(
-            f"/boot/firmware  {human_bytes(b.free)} free" if b else ""
+            f"boot  {human_bytes(b.free)} free" if b else ""
         )
+
+        h = self.stats.hailo.snapshot()
+        if not h.get("present"):
+            self.npu_value.set_label("n/a")
+            self.npu_detail.set_label("no Hailo device")
+        elif h.get("error"):
+            self.npu_value.set_label("--")
+            self.npu_detail.set_label(h["error"])
+        else:
+            if h.get("util") is not None:
+                self.npu_value.set_label(f"{h['util']:.0f}")
+                set_heat_class(self.npu_value, h["util"], 70, 90)
+            else:
+                self.npu_value.set_label("--")
+            arch = h.get("arch") or "Hailo"
+            fw = f"  fw {h['fw']}" if h.get("fw") else ""
+            self.npu_detail.set_label(f"{arch}{fw}")
+            self.npu_temp.set_label(
+                f"{h['temp']:.1f} °C" if h.get("temp") is not None else "temp n/a"
+            )
+            if h.get("ram_total_kb"):
+                self.npu_note.set_label(
+                    f"RAM {human_bytes((h.get('ram_used_kb') or 0) * 1024)} / "
+                    f"{human_bytes(h['ram_total_kb'] * 1024)}"
+                )
+            else:
+                self.npu_note.set_label(h.get("util_note", ""))
 
         self.net_ip.set_label(s["ip"] or "offline")
         self.net_rates.set_label(f"↓ {human_rate(s['rx'])}    ↑ {human_rate(s['tx'])}")

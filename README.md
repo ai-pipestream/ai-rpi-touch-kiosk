@@ -3,9 +3,21 @@
 Fullscreen system-stats kiosk for a Raspberry Pi 5 with a Pimoroni HyperPixel
 4.0 Touch (800x480). Native GTK4 / libadwaita app, no browser.
 
-Shows CPU (total, per core, clock, load), temperature with fan RPM and
-throttling state, memory and swap, storage, network IP and throughput, uptime
-and process count, with rolling one-second graphs.
+Shows CPU (total, per core, clock, load), VideoCore GPU (utilisation from the
+v3d driver's `gpu_stats`, clock, buffer memory and CMA pool), temperature with
+fan RPM and throttling state, memory and swap, storage, network IP and
+throughput, the Hailo NPU on the AI HAT (architecture, firmware, temperature,
+and utilisation / RAM when HailoRT 5.3 or newer is installed), uptime and
+process count, with rolling one-second graphs.
+
+The GPU has no dedicated memory on a Pi 5: "GPU buffers" is what the v3d
+driver currently has allocated from system RAM (read from debugfs, which
+Raspberry Pi OS makes readable to the `sudo` group), and the CMA line is the
+fixed contiguous pool the display pipeline draws from. The Hailo device is
+polled on a background thread every two seconds, opened and released each
+time so the kiosk never holds it while an inference app needs it; HailoRT
+5.1.1 (current in the Pi repo) has no utilisation API, so that field shows
+a note until the runtime is upgraded.
 
 The **Desktop** button drops out of fullscreen and minimises the kiosk so the
 normal desktop is usable. The taskbar entry or the "Pi Stats Kiosk" launcher
