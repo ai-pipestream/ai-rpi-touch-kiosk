@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Pi Stats Kiosk
+Comment=Fullscreen system stats for the touchscreen
+Exec=@APP@
+Icon=utilities-system-monitor
+Terminal=false
+Categories=System;Monitor;
+StartupNotify=false
